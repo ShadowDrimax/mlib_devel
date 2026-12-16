@@ -26,8 +26,7 @@ import csv      # read core_info.tab to populate device tree nodes in VitisBacke
 # For xml2vhdl generation from Oxford
 import xml.dom.minidom
 import xml.etree.ElementTree as ET
-# For new Python sdtgen to process .xsa files
-import subprocess
+import zipfile
 
 #JH: I don't know what this is, but I suspect here is a better place for it than constraints.py
 MAX_IMAGE_CHUNK_SIZE = 1988
@@ -1356,90 +1355,71 @@ class VitisBackend(ToolflowBackend):
         # The goal however is to get to this point where the full xilinx and jasper dt are combined.
         # The potential complication here is that the user needs to make sure to checkout the branch
         # version of the xlnx device tree matching the version of vivado/xsct that is being used.
-        self.xlnx_dt_path = os.getenv('XLNX_DT_REPO_PATH')
-        if self.xlnx_dt_path is None:
-            raise RuntimeError('The enviornment variable `XLNX_DT_REPO_PATH` is not on the path.')
+        self.xlnx_dt_path = os.getenv('XLNX_DT_REPO_PATH', '')
 
         self.name = 'vitis'
         ToolflowBackend.__init__(self, plat=plat, compile_dir=compile_dir)
 
+
+    def _extract_rfdc_info_from_xsa(self):
+        """
+        Extract RFDC IP configuration parameters and input clock ports directly from
+        the hardware handoff (.hwh) inside self.xsa_loc into jdts/rfdc/rfdc.txt.
+        """
+        rfdc_mod = None
+        with zipfile.ZipFile(self.xsa_loc, 'r') as zf:
+            hwh_names = [n for n in zf.namelist() if n.endswith('.hwh')]
+            if not hwh_names:
+                self.logger.warning('No .hwh file found in %s', self.xsa_loc)
+                return None
+            for hwh_name in hwh_names:
+                root = ET.fromstring(zf.read(hwh_name))
+                for mod in root.findall('.//MODULE'):
+                    if mod.attrib.get('MODTYPE') == 'usp_rf_data_converter':
+                        rfdc_mod = mod
+                        break
+                if rfdc_mod is not None:
+                    break
+
+        if rfdc_mod is None:
+            return None
+
+        rfdc_dir = os.path.join(self.jdtspath, 'rfdc')
+        os.makedirs(rfdc_dir, exist_ok=True)
+        lines = ['# Property Type Read-only Value']
+        for param in rfdc_mod.findall('./PARAMETERS/PARAMETER'):
+            name = param.attrib.get('NAME', '')
+            val = param.attrib.get('VALUE', '')
+            if name and val != '':
+                lines.append('CONFIG.{:s} string false {:s}'.format(name, val))
+
+        clks = [
+            p.attrib['NAME']
+            for p in rfdc_mod.findall('./PORTS/PORT')
+            if p.attrib.get('SIGIS', '').lower() == 'clk' and p.attrib.get('DIR', '').upper() == 'I'
+        ]
+        if clks:
+            lines.append('DT.CLOCKS ' + ' '.join(clks))
+
+        rfdc_txt = os.path.join(rfdc_dir, 'rfdc.txt')
+        helpers.write_file(rfdc_txt, '\n'.join(lines) + '\n')
+        return rfdc_txt
 
     def compile(self):
         """
         This will break plain ole fpga's (non xlnx zynq soc's). This is a temporary implementation
         placeholder. Will be moving to seperate back end class.
 
-        The general idea here is to run Vitis (xsct) with the platform hardware (.xsa) to generate
-        supporting software products to create a device tree overlay. The following:
-          1. makes a `jdts` dir in the `compile_dir` to hold the build products
-          2. create an empty `xsct_gogogo.tcl` (similar to the Vivado jasper flow) so that:
-            a. can build xilinx device tree (requiring the xlnx-device-tree repo)
-            b. allow each peripheral device (yellow block) to also add xsct commands to
-               generate whatever they need. In the case of the `rfdc` it is not explicitly
-               added to the MPSoC and there is no mmap path managed by Vivado. This excludes
-               the rfdc from being auto-magically included as part of the exported drivers
-               from the xlnx device tree driver information. However, the IP and its
-               configuration is still present within the `.xsa` hardware project and we can
-               instead manually build the device tree to match what xrfdc driver expects.
-          3. run `xsct` against the generated `xsct_gogogo.tcl` file
-          4. take all of the products generated and build one complete `jasper.dtsi` device
-             tree overaly description that is later compiled with `dtc` producing a compatible
-             overlay.
+        Extracts IP configuration from the exported Vivado hardware platform (.xsa),
+        combines it with CASPER's memory map (`core_info.tab`) so peripherals use the
+        correct `xml2vhdl` AXI4-Lite addresses and `libxrfdc` 2.4 ABI expected by
+        `tcpborphserver`, and generates `jasper.dtsi` for compilation with `dtc`.
         """
-        # Changes: 
-        # 1. Removed the legacy xsct command generation loop and the XILINX_PATH environment 
-        #    variable modification.
-        # 2. Integrated the sdtgen pipeline to natively extract the complete system topology 
-        #    directly from the exported Vivado hardware handoff archive (.xsa).
-        # 3. Implemented the lopper filtering engine to parse the raw system device tree and 
-        #    isolate programmable logic peripheral allocations into the standard pl.dtsi layout.
-
-        self.logger.info('Extracting raw device tree via sdtgen')
-        # Define your staging directory for the raw System Device Tree
-        sdt_output_dir = os.path.join(self.jdtspath, 'sdt_raw')
-        os.makedirs(sdt_output_dir, exist_ok=True)
-
-        # Run sdtgen using the embedded TCL interpreter evaluation mode
-        sdtgen_cmd = [
-            'sdtgen',
-            '-eval',
-            f'set_dt_param -xsa {{{self.xsa_loc}}} -dir {{{sdt_output_dir}}}; generate_sdt'
-        ]
-
-        self.logger.info(f"Executing sdtgen: {' '.join(sdtgen_cmd)}")
-        res = subprocess.run(sdtgen_cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            self.logger.error(res.stderr)
-            raise RuntimeError("sdtgen hardware processing failed!")
-
-        self.logger.info('Filtering programmable logic via lopper')
-        # Select the generated base system device tree source file
-        base_sdt_file = os.path.join(sdt_output_dir, 'system-top.dts')
-
-        # Setup target destination path matching the old output configuration
         os.makedirs(self.jdtspath, exist_ok=True)
-        output_dtsi = os.path.join(self.jdtspath, 'pl.dtsi')
 
-        # Craft the lopper invocation using the target input framework
-        lopper_cmd = [
-            'lopper',
-            '-f', # Force overwrite
-            '-i', 'device-tree-xlnx/lopper/fragments/pl-overlay.yaml', # Path to standard overlay ruleset
-            base_sdt_file,
-            output_dtsi
-        ]
+        self.logger.info('Extracting RFDC hardware configuration from .xsa')
+        rfdc_txt = self._extract_rfdc_info_from_xsa()
 
-        self.logger.info(f"Executing lopper: {' '.join(lopper_cmd)}")
-        res = subprocess.run(lopper_cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            self.logger.error(res.stderr)
-            raise RuntimeError("lopper filtering failed to generate device tree blocks!")
-
-
-        """
-        With software products generated from everything in our hardware platform we can Now make another pass
-        to piece results together. In this case, build a dtsi incorporating xlnx and jasper generated products
-        """
         self.logger.info('Assembling jasper dt node')
         # assemble dt node
         dtstr = []
@@ -1447,10 +1427,6 @@ class VitisBackend(ToolflowBackend):
         dtstr.append('/dts-v1/;')
         dtstr.append('/plugin/;')
         dtstr.append('')
-
-        # ideally, we would also include the xilinx provided dtsi and then include the casper
-        # built fragments, this allows to easily build a complete dto
-        # dtstr.append('/include/ "xil/pl.dtsi"')
 
         # ideally,this would be replaced with direct access to mmap addrs, if at all possible
         # this is also dependent on `core_info.tab` not changing names
@@ -1476,11 +1452,23 @@ class VitisBackend(ToolflowBackend):
         # To do this requires that we manage the assembly process needing to extend each peripherals
         # `gen_dt_node()` method to include the ability to pass node information in the dt generation
         # process (or at least use dt aliases so the nodes can be added just by their name)
-        for p in self.periph_objs:
-            if p.name in mmap:
-                dt = p.gen_dt_node(mmap_info=mmap[p.name], jdts_dir=self.jdtspath)
+        included_fragments = set()
+        for p in (self.periph_objs or []):
+            mmap_key = p.name if p.name in mmap else ('rfdc' if getattr(p, 'blocktype', None) == 'rfdc' and 'rfdc' in mmap else None)
+            if mmap_key is not None:
+                dt = p.gen_dt_node(mmap_info=mmap[mmap_key], jdts_dir=self.jdtspath)
                 if dt is not None:
-                    dtstr.append('/include/ "{:s}/{:s}-overlay-fragment.dtsi"'.format(p.name, p.name))
+                    frag = '{:s}/{:s}-overlay-fragment.dtsi'.format(mmap_key, mmap_key)
+                    if frag not in included_fragments:
+                        dtstr.append('/include/ "{:s}"'.format(frag))
+                        included_fragments.add(frag)
+
+        rfdc_frag = 'rfdc/rfdc-overlay-fragment.dtsi'
+        if rfdc_frag not in included_fragments and rfdc_txt is not None and 'rfdc' in mmap:
+            from yellow_blocks.rfdc import rfdc as rfdc_yb
+            dtsopath = os.path.join(self.jdtspath, 'rfdc', 'rfdc-overlay-fragment')
+            rfdc_yb.gen_rfdc_dt(rfdc_txt, dtsopath, '0x{:s}'.format(mmap['rfdc']['baseaddr']))
+            dtstr.append('/include/ "{:s}"'.format(rfdc_frag))
 
         dtstr.append('/{')
         dtstr.append('};')

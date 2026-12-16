@@ -1069,14 +1069,24 @@ class rfdc(YellowBlock):
     return []
 
   def gen_dt_node(self, mmap_info, jdts_dir):
-      """
-      Bypassed for modern System Device Tree compilation. Node mapping 
-      is handled automatically through sdtgen and lopper pipelines.
-      """
-      return None
+    """
+    Generate the RFDC device tree overlay fragment using the CASPER memory-mapped
+    base address from ``mmap_info`` and the intermediate IP property dump in ``jdts_dir``.
+    """
+    baseaddr = mmap_info['baseaddr']
+    # where the intermediate configuration information from xsa/xsct is stored
+    propinfo = '{:s}/{:s}/{:s}'.format(jdts_dir, 'rfdc', 'rfdc.txt')
+    # our output peripheral fragment
+    dtsopath = '{:s}/{:s}/{:s}'.format(jdts_dir, 'rfdc', 'rfdc-overlay-fragment')
+
+    # writes dtsi fragment
+    dt = self.gen_rfdc_dt(propinfo, dtsopath, '0x{:s}'.format(baseaddr))
+
+    return dt
 
 
-  def gen_rfdc_dt(self, fpath, opath, baseaddr):
+  @staticmethod
+  def gen_rfdc_dt(fpath, opath, baseaddr):
     """
     Generates device tree node for xilinx rfdc, dumps the device tree
     description as a dtsi and compiles using `dtc` to a dtbo for application as
@@ -1129,7 +1139,7 @@ class rfdc(YellowBlock):
     dt['num-insts'] = '<0x1>;'
 
     # baseaddr and size of rfdc address space to be used to complete the node unit-address
-    dt['baseaddr'] = baseaddr
+    dt['baseaddr'] = baseaddr.lower()
     dt['range'] = '0x40000'
 
     # hard code device id to be zero, only one rfdc allowed
@@ -1146,18 +1156,24 @@ class rfdc(YellowBlock):
     s = fd.readline()
 
     # main parsing loop builind the `rfdc_params` dict
-    for s in fd.readlines():
-      s = s.split()
+    for line in fd.readlines():
+      s = line.split()
+      if not s:
+        continue
 
       k = s[0]
-      if "CONFIG." in k:
+      if "CONFIG." in k and len(s) >= 4:
         v = s[3]
         rfdc_params[k[7:]] = v # strip "CONFIG." and add value
       elif "DT.CLOCKS" in k:
         clks = s[1:]
-        clkstr = (len(clks)*'"{:s}"').format(*clks)
-        clkstr = clkstr.replace('""', '", "')
-        dt['clock-names'] = clkstr + ";"
+        if clks:
+          clkstr = (len(clks)*'"{:s}"').format(*clks)
+          clkstr = clkstr.replace('""', '", "')
+          dt['clock-names'] = clkstr + ";"
+
+    if 'clock-names' not in dt:
+      dt['clock-names'] = '"s_axi_aclk";'
 
     fd.close()
 
@@ -1172,14 +1188,11 @@ class rfdc(YellowBlock):
         # opt for casper provided `baseaddr` as the rfdc is managed by the casper axi4lite mmap and not
         # the vivado board design
         #v = rfdc_params[k]
-        v = dt['baseaddr'] # e.g., 0xA0040000
+        v = dt['baseaddr'] # e.g., 0xA0200000
 
         dt['baseaddr'] = v.lower()
-
-        # low address in little-endian
-        param_list += " {:2s} {:2s} {:2s} {:2s}".format(v[8:10], v[6:8], v[4:6], v[2:4])#format(v[2:4], v[4:6], v[6:8], v[8:10])
-        # high address hard coded to 0x00000000
-        param_list += " 00 00 00 00"
+        p = struct.pack('<Q', int(dt['baseaddr'], 16))
+        param_list += " {:s}".format(p.hex(' ', 1))
 
       else:
         if ('_Sampling_Rate' in k) or ('_Refclk_Freq' in k) or ('_Fabric_Freq' in k) or ('_Fs_Max' in k):
@@ -1187,7 +1200,7 @@ class rfdc(YellowBlock):
           t = float
         else:
           fmt = '<i' # little-endian int
-          t = int
+          t = lambda val: int(val, 16) if isinstance(val, str) and val.lower().startswith('0x') else int(val)
 
         if k in rfdc_params.keys():
           v = rfdc_params[k]
@@ -1241,6 +1254,9 @@ class rfdc(YellowBlock):
 
     # write dtsi node to file
     dtnode = '\n'.join(dtstr)
+    out_dir = os.path.dirname(opath)
+    if out_dir:
+      os.makedirs(out_dir, exist_ok=True)
     fd = open(opath+'.dtsi', 'w+')
     fd.write(dtnode)
     fd.close()
